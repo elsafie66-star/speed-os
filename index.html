@@ -44,6 +44,12 @@
   var watchId = null, lastPos = null, lastPosAt = 0, gpsErr = '';
   var pingTimer = null, dogTimer = null, wakeLock = null, arrivedKey = null, arrivedGate = '';
 
+  function savedArrival() { return S.get('arrived', null); }
+  function markArrival(shiftId, at, gateName) {
+    if (!shiftId) return;
+    S.set('arrived', { shiftId: String(shiftId), at: at || new Date().toISOString(), gate: gateName || '' });
+  }
+
   function gate() {
     var list = (bootData && bootData.factories) || [];
     var code = me && me.line && me.line.factory;
@@ -146,8 +152,11 @@
       if (arrivedKey !== key) {
         arrivedKey = key;
         arrivedGate = r.gate || '';
+        markArrival(me.shift.id, r.at, r.gate);
         S.toast('وصلت ' + (r.gate || 'المصنع') + ' — تم تسجيل الوصول');
         load();
+      } else {
+        markArrival(me.shift.id, r.at, r.gate);
       }
     }
     paintGps(r);
@@ -372,7 +381,9 @@
       ]);
     }
     var mins = S.minutesBetween(sh.startAt || sh.start, new Date().toISOString());
-    var arrived = sh.arrivedAt || sh.at || '';
+    var saved = savedArrival();
+    var arrived = (saved && String(saved.shiftId) === String(sh.id)) ? saved.at : (sh.arrivedAt || sh.at || '');
+    if (saved && String(saved.shiftId) === String(sh.id)) arrivedGate = saved.gate || arrivedGate;
     var end = el('button', { class: 'btn full bad', type: 'button', text: 'إنهاء الوردية' });
     end.addEventListener('click', function () { endDialog(); });
     return el('section', { class: 'card ok' }, [
