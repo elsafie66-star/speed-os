@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#12141a">
+<title>السواق — Speed OS</title>
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="core.css">
+<style>
+  .pax-add{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  @media(max-width:430px){.pax-add{grid-template-columns:1fr}}
+  .ph{display:flex;align-items:center;gap:10px}
+  .ph .thumb{width:64px;height:64px;border-radius:10px;border:1px solid var(--line);object-fit:cover;background:#f2f3f5;display:block}
+  .ph .btn{flex:1}
+  .big{font-size:22px;font-weight:700}
+  @media(min-width:900px){
+    .wrap{max-width:1020px;display:grid;grid-template-columns:1fr 1fr;align-items:start;gap:14px}
+    .wrap>.head{grid-column:1/-1}
+    #map{height:300px}
+  }
+</style>
+</head>
+<body>
+<div id="stale" class="banner hide">تتبع الموقع متوقف — افتح الموقع واقفل الشاشة من الإعدادات</div>
+<div id="app" class="wrap"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="core.js"></script>
+<script>
+(function () {
+  'use strict';
+  var S = window.SPEED, el = S.el, app = document.getElementById('app');
+  var bootData = null, me = null, busy = false;
+  var MAP = null, meMark = null, gateMark = null, routeLine = null, mapBox = null;
+
+  /* ============ GPS ============ */
+  var watchId = null, lastPos = null, lastPosAt = 0, gpsErr = '';
+  var pingTimer = null, dogTimer = null, wakeLock = null, arrivedKey = null, arrivedGate = '';
+
+  function gate() {
+    var list = (bootData && bootData.factories) || [];
+    var code = me && me.line && me.line.factory;
+    var g = code ? list.filter(function (x) { return String(x.code) === String(code); })[0] : null;
+    return g || list[0] || { code: 'F5-1210', name: 'المصنع', lat: 30.87205, lng: 29.60725, radius: 150 };
+  }
+
+  function onPos(p) {
+    lastPos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, spd: p.coords.speed };
+    lastPosAt = Date.now();
+    gpsErr = '';
+    drawMap();
+    paintGps();
+  }
+  function onPosErr(e) {
+    gpsErr = (e && e.code === 1) ? 'لازم تسمح للموقع من إعدادات المتصفح' : 'مش قادر أحدد مكانك دلوقتي';
+    paintGps();
+  }
+  function startWatch() {
+    if (watchId !== null) return;
+    if (!navigator.geolocation) { gpsErr = 'الجهاز مش بيدعم تحديد الموقع'; return; }
+    watchId = navigator.geolocation.watchPosition(onPos, onPosErr, {
+      enableHighAccuracy: true, maximumAge: 15000, timeout: 30000
+    });
+  }
+  function stopWatch() {
+    if (watchId !== null && navigator.geolocation) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  }
+  function getPos() {
+    return new Promise(function (resolve) {
+      if (lastPos && Date.now() - lastPosAt < 120000) return resolve(lastPos);
+      if (!navigator.geolocation) return resolve(lastPos);
+      navigator.geolocation.getCurrentPosition(function (p) {
+        onPos(p); resolve(lastPos);
+      }, function () { resolve(lastPos); }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 });
+    });
+  }
+  async function keepAwake(on) {
+    try {
+      if (on) {
+        if ('wakeLock' in navigator && !wakeLock) {
+          wakeLock = await navigator.wakeLock.request('screen');
+          wakeLock.addEventListener('release', function () { wakeLock = null; });
+        }
+      } else if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (e) { /* المتصفح رفض — مش مشكلة */ }
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && me && me.shift) { keepAwake(true); startWatch(); paintGps(); }
+  });
+
+  /* ============ الطابور بدون نت ============ */
+  function qGet() { return S.get('q', []); }
+  function qSet(a) { S.set('q', a.slice(-60)); }
+  function qPush(item) { var q = qGet(); q.push(item); qSet(q); }
+
+  async function sendPing(item) {
+    var id = S.get('driver');
+    if (!id) return { ok: false };
+    try {
+      var r = await S.api('ping', {
+        driverId: id,
+        lat: item.lat == null ? '' : item.lat,
+        lng: item.lng == null ? '' : item.lng,
+        acc: item.acc == null ? '' : item.acc,
+        spd: item.spd == null ? '' : item.spd,
+        ts: item.ts || new Date().toISOString()
+      });
+      return r || { ok: false };
+    } catch (e) { return { ok: false, network: true }; }
+  }
+
+  async function flushQueue() {
+    var q = qGet();
+    if (!q.length) return;
+    var left = [];
+    for (var i = 0; i < q.length; i++) {
+      var it = q[i];
+      if (it && it.ts) it.delayed = (Date.now() - Date.parse(it.ts)) > 180000;
+      var r = await sendPing(it);
+      if (!r || !r.ok) { left = q.slice(i); break; }
+    }
+    qSet(left);
+  }
+
+  async function tick() {
+    if (!me || !me.shift) return;
+    await flushQueue();
+    var item = {
+      lat: lastPos ? lastPos.lat : null,
+      lng: lastPos ? lastPos.lng : null,
+      acc: lastPos ? lastPos.acc : null,
+      spd: lastPos ? lastPos.spd : null,
+      ts: new Date().toISOString()
+    };
+    var r = await sendPing(item);
+    if (!r || !r.ok) { qPush(item); paintGps(); return; }
+    if (r.inside || r.gate) {
+      var key = me.shift.id || 'open';
+      if (arrivedKey !== key) {
+        arrivedKey = key;
+        arrivedGate = r.gate || '';
+        S.toast('وصلت ' + (r.gate || 'المصنع') + ' — تم تسجيل الوصول');
+        load();
+      }
+    }
+    paintGps(r);
+  }
+  function startPings() {
+    stopPings();
+    pingTimer = setInterval(tick, 60000);
+    setTimeout(tick, 1500);
+  }
+  function stopPings() { if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } }
+  window.addEventListener('online', function () { if (me && me.shift) { tick(); } });
+
+  /* ============ شريط الحالة ============ */
+  function paintGps(last) {
+    var bar = document.getElementById('stale');
+    var chip = document.getElementById('gpsChip');
+    var info = document.getElementById('gpsInfo');
+    var shiftOn = !!(me && me.shift);
+    var stale = shiftOn && (!!gpsErr || !lastPosAt || (Date.now() - lastPosAt) > 180000);
+    if (bar) bar.classList.toggle('hide', !stale);
+    if (bar) bar.textContent = gpsErr ? ('تتبع الموقع متوقف — ' + gpsErr) : 'تتبع الموقع متوقف — من ٣ دقايق مش واصلنا مكانك';
+    if (chip) {
+      chip.className = 'chip ' + (!shiftOn ? '' : stale ? 'bad' : 'ok');
+      chip.textContent = !shiftOn ? 'التتبع بيبدأ مع الوردية' : stale ? 'التتبع متوقف' : 'التتبع شغال';
+    }
+    if (info) {
+      var g = gate();
+      var d = lastPos ? S.distM(lastPos, g) : null;
+      info.textContent = lastPos
+        ? ('آخر تحديث ' + S.ago(new Date(lastPosAt).toISOString()) + ' · المسافة للمصنع ' + S.distText(d))
+        : 'بندوّر على مكانك…';
+    }
+  }
+
+  /* ============ الخريطة ============ */
+  function drawMap() {
+    if (!mapBox || !window.L) return;
+    var g = gate();
+    if (!MAP) {
+      MAP = L.map(mapBox, { zoomControl: true, attributionControl: false }).setView([g.lat, g.lng], 13);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(MAP);
+      gateMark = L.circleMarker([g.lat, g.lng], { radius: 9, color: '#0f7a3d', fillColor: '#0f7a3d', fillOpacity: .9 })
+        .addTo(MAP).bindTooltip(g.name || 'المصنع');
+      L.circle([g.lat, g.lng], { radius: +g.radius || 150, color: '#0f7a3d', weight: 1, fillOpacity: .08 }).addTo(MAP);
+    }
+    if (lastPos) {
+      if (!meMark) meMark = L.circleMarker([lastPos.lat, lastPos.lng], { radius: 8, color: '#12141a', fillColor: '#12141a', fillOpacity: .9 }).addTo(MAP);
+      meMark.setLatLng([lastPos.lat, lastPos.lng]);
+      if (!routeLine) { routeLine = L.polyline([[lastPos.lat, lastPos.lng], [g.lat, g.lng]], { color: '#1a56db', weight: 3, dashArray: '6 6' }).addTo(MAP); }
+      else routeLine.setLatLngs([[lastPos.lat, lastPos.lng], [g.lat, g.lng]]);
+    }
+    setTimeout(function () { if (MAP) MAP.invalidateSize(); }, 120);
+  }
+
+  /* ============ التسجيل ============ */
+  function renderRegister(msg) {
+    stopWatch(); stopPings();
+    var cats = (bootData && bootData.cats) || [];
+    var lines = (bootData && bootData.lines) || [];
+    var pick = { cat: cats[0] ? cats[0].key : 'car4', line: null };
+    var photos = { license: '', carLicense: '' };
+
+    var lineSel = el('select', {});
+    function fillLines() {
+      lineSel.replaceChildren();
+      lineSel.appendChild(el('option', { value: '', text: 'اختار الخط' }));
+      lines.filter(function (l) { return String(l.cat || l.category) === pick.cat; })
+        .forEach(function (l) {
+          lineSel.appendChild(el('option', { value: l.no, text: 'خط ' + S.arN(l.no) + ' — ' + l.name }));
+        });
+      pick.line = lineSel.value ? Number(lineSel.value) : null;
+    }
+
+    var catBox = el('div', { class: 'row wrap-r' }, cats.map(function (c) {
+      var b = el('button', {
+        class: 'chip pick' + (c.key === pick.cat ? ' on' : ''), type: 'button', text: c.label,
+        onclick: function () {
+          pick.cat = c.key;
+          [].forEach.call(catBox.children, function (x) { x.classList.remove('on'); });
+          b.classList.add('on');
+          fillLines();
+        }
+      });
+      return b;
+    }));
+
+    fillLines();
+    lineSel.addEventListener('change', function () { pick.line = lineSel.value ? Number(lineSel.value) : null; });
+
+    var name = el('input', { placeholder: 'اسمك زي البطاقة', autocomplete: 'name' });
+    var phone = el('input', { placeholder: 'رقم تليفونك', inputmode: 'tel', autocomplete: 'tel' });
+    var alt = el('input', { placeholder: 'رقم تاني (اختياري)', inputmode: 'tel' });
+    var plate = el('input', { placeholder: 'لوحة العربية (مثال: س ب ج 1234)' });
+
+    function photoRow(label, key) {
+      var img = el('img', { class: 'thumb', alt: '' });
+      var inp = el('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'hide' });
+      var btn = el('button', { class: 'btn ghost sm', type: 'button', text: 'صوّر ' + label, onclick: function () { inp.click(); } });
+      inp.addEventListener('change', async function () {
+        var f = inp.files && inp.files[0];
+        if (!f) return;
+        btn.disabled = true; btn.textContent = 'بنجهّز الصورة…';
+        try {
+          photos[key] = await S.shrink(f, 1000, 0.7);
+          img.src = photos[key];
+          btn.textContent = 'اتصورت ✓ — غيّر';
+        } catch (e) { S.toast('الصورة مش راضية تتحمل، جرب تاني'); btn.textContent = 'صوّر ' + label; }
+        btn.disabled = false;
+      });
+      return el('div', { class: 'f' }, [el('span', { text: label }), el('div', { class: 'ph' }, [img, btn, inp])]);
+    }
+
+    var go = el('button', { class: 'btn full', type: 'button', text: 'سجّل وابدأ' });
+    go.addEventListener('click', async function () {
+      if (busy) return;
+      var nm = name.value.trim(), ph = phone.value.trim(), pl = plate.value.trim();
+      if (!nm || !ph || !pl || !pick.line) { S.toast('كمّل الاسم والتليفون والخط واللوحة'); return; }
+      if (!/^0?1[0-9]{9}$/.test(ph.replace(/\s/g, ''))) { S.toast('رقم التليفون مش مظبوط'); return; }
+      if (!photos.license || !photos.carLicense) { S.toast('محتاج صورة رخصة السواق وصورة رخصة العربية'); return; }
+      busy = true; go.disabled = true; go.textContent = 'بنسجّل…';
+      try {
+        var r = await S.api('register', {
+          name: nm, phone: ph, altPhone: alt.value.trim(), carType: pick.cat, plate: pl,
+          license: photos.license, carLicense: photos.carLicense
+        });
+        if (!r || !r.ok || !r.driver) { S.toast(S.errMsg(r)); return; }
+        S.set('driver', r.driver.id);
+        var as = await S.api('selfAssign', { driverId: r.driver.id, line: pick.line });
+        if (as && as.ok) { await load(); return; }
+        renderPickLine((as && as.error) ? as.error : 'الخط مش فاضي، اختار خط تاني', r.driver);
+      } catch (e) { S.toast('حصلت مشكلة في الشبكة، جرب تاني'); }
+      finally { busy = false; go.disabled = false; go.textContent = 'سجّل وابدأ'; }
+    });
+
+    app.replaceChildren(
+      el('div', { class: 'head' }, [
+        el('img', { src: 'logo.png', alt: '' }),
+        el('div', { class: 'who' }, [el('b', { text: 'Speed' }), el('span', { text: 'تسجيل السواق' })])
+      ]),
+      el('section', { class: 'card' }, [
+        el('h1', { class: 'title', text: 'سجّل مرة واحدة وبعدها تدخل على طول' }),
+        msg ? el('div', { class: 'chip bad', text: msg }) : null,
+        el('div', { class: 'f' }, [el('span', { text: 'نوع العربية' }), catBox]),
+        el('div', { class: 'f' }, [el('span', { text: 'الخط' }), lineSel]),
+        el('div', { class: 'f' }, [el('span', { text: 'الاسم' }), name]),
+        el('div', { class: 'f' }, [el('span', { text: 'التليفون' }), phone]),
+        el('div', { class: 'f' }, [el('span', { text: 'رقم تاني (اختياري)' }), alt]),
+        el('div', { class: 'f' }, [el('span', { text: 'لوحة العربية' }), plate]),
+        photoRow('رخصة السواق', 'license'),
+        photoRow('رخصة العربية', 'carLicense'),
+        el('div', { class: 'note', text: 'الصور بتتخزن مع ملفك ومحدش بيشوفها غير الإدارة.' }),
+        go
+      ])
+    );
+  }
+
+  /* ============ اختيار خط (بعد التسجيل لو الخط مشغول) ============ */
+  function renderPickLine(msg, driver) {
+    var lines = (bootData && bootData.lines) || [];
+    var cat = (driver && driver.carType) || 'car4';
+    var mine = lines.filter(function (l) { return String(l.cat || l.category) === cat; });
+    var box = el('div', { class: 'list' });
+    mine.forEach(function (l) {
+      var b = el('button', { class: 'btn ghost full', type: 'button', text: 'خط ' + S.arN(l.no) + ' — ' + l.name });
+      b.addEventListener('click', async function () {
+        b.disabled = true; b.textContent = 'بنسجّل…';
+        try {
+          var r = await S.api('selfAssign', { driverId: S.get('driver'), line: l.no });
+          if (r && r.ok) { await load(); return; }
+          S.toast((r && r.error) ? r.error : 'الخط مش فاضي');
+        } catch (e) { S.toast('حصلت مشكلة، جرب تاني'); }
+        b.disabled = false; b.textContent = 'خط ' + S.arN(l.no) + ' — ' + l.name;
+      });
+      box.appendChild(b);
+    });
+    app.replaceChildren(
+      el('div', { class: 'head' }, [el('img', { src: 'logo.png', alt: '' }), el('div', { class: 'who' }, [el('b', { text: 'Speed' }), el('span', { text: 'اختار خطك' })])]),
+      el('section', { class: 'card' }, [
+        el('h1', { class: 'title', text: 'اختار خط فاضي' }),
+        msg ? el('div', { class: 'chip bad', text: msg }) : null,
+        el('div', { class: 'grey', text: 'كل خط بياخد سواق واحد. لو خطك مشغول، اختار خط تاني أو كلّم الإدارة.' }),
+        box
+      ])
+    );
+  }
+
+  /* ============ الصفحة الرئيسية ============ */
+  function headerCard() {
+    var d = me.driver, ln = me.line || {};
+    var catLabel = (bootData.cats.filter(function (c) { return c.key === d.carType; })[0] || {}).label || '';
+    return el('div', { class: 'head' }, [
+      el('img', { src: 'logo.png', alt: '' }),
+      el('div', { class: 'who grow' }, [
+        el('b', { text: d.name }),
+        el('span', { text: 'خط ' + S.arN(ln.no || d.line || '—') + ' — ' + (ln.name || '') + (catLabel ? ' · ' + catLabel : '') })
+      ]),
+      el('button', {
+        class: 'btn flat sm', type: 'button', text: 'ملفي',
+        onclick: function () { openProfile(); }
+      })
+    ]);
+  }
+
+  function shiftCard() {
+    var sh = me.shift;
+    if (!sh) {
+      var b = el('button', { class: 'btn full ok', type: 'button', text: 'ابدأ الوردية' });
+      b.addEventListener('click', async function () {
+        if (busy) return; busy = true; b.disabled = true; b.textContent = 'بنسجّل…';
+        try {
+          var pos = await getPos();
+          var r = await S.api('shiftStart', { driverId: S.get('driver'), lat: pos ? pos.lat : '', lng: pos ? pos.lng : '' });
+          if (r && r.ok) { arrivedKey = null; await load(); }
+          else S.toast(S.errMsg(r));
+        } catch (e) { S.toast('حصلت مشكلة، جرب تاني'); }
+        finally { busy = false; b.disabled = false; b.textContent = 'ابدأ الوردية'; }
+      });
+      return el('section', { class: 'card' }, [
+        el('div', { class: 'row between' }, [el('h2', { class: 'title sm', text: 'ورديتك' }), el('span', { class: 'chip', text: 'مقفولة' })]),
+        el('div', { class: 'grey', text: 'اضغط «ابدأ الوردية» لما تنزل، وهنسجل مكانك ووقتك.' }),
+        b
+      ]);
+    }
+    var mins = S.minutesBetween(sh.startAt || sh.start, new Date().toISOString());
+    var arrived = sh.arrivedAt || sh.at || '';
+    var end = el('button', { class: 'btn full bad', type: 'button', text: 'إنهاء الوردية' });
+    end.addEventListener('click', function () { endDialog(); });
+    return el('section', { class: 'card ok' }, [
+      el('div', { class: 'row between' }, [el('h2', { class: 'title sm', text: 'الوردية شغالة' }), el('span', { class: 'chip ok', text: S.durText(mins) })]),
+      el('div', { class: 'grey', text: 'بدأت ' + S.arTime(sh.startAt || sh.start) + (sh.shiftNo ? ' · وردية رقم ' + S.arN(sh.shiftNo) : '') }),
+      arrived
+        ? el('div', { class: 'chip ok', text: 'وصلت المصنع ' + S.arTime(arrived) + (arrivedGate ? ' — ' + arrivedGate : '') })
+        : el('div', { class: 'chip', text: 'لسه متسجلش وصول — بيتم لوحده لما تدخل بوابة المصنع' }),
+      end
+    ]);
+  }
+
+  function endDialog() {
+    var wo = el('input', { type: 'number', min: '0', inputmode: 'numeric', placeholder: '٠' });
+    var wi = el('input', { type: 'number', min: '0', inputmode: 'numeric', placeholder: '٠' });
+    var go = el('button', { class: 'btn full bad', type: 'button', text: 'أكّد إنهاء الوردية' });
+    var sheet = el('div', { class: 'sheet' }, [
+      el('h2', { class: 'title', text: 'إنهاء الوردية' }),
+      el('div', { class: 'f' }, [el('span', { text: 'عدد العمال اللي نزلوا' }), wo]),
+      el('div', { class: 'f' }, [el('span', { text: 'عدد العمال اللي رجعوا معاك' }), wi]),
+      go,
+      el('button', { class: 'btn ghost full', type: 'button', text: 'رجوع', onclick: function () { closeModal(); } })
+    ]);
+    openModal(sheet);
+    go.addEventListener('click', async function () {
+      go.disabled = true; go.textContent = 'بنقفل…';
+      try {
+        var pos = await getPos();
+        var r = await S.api('shiftEnd', {
+          driverId: S.get('driver'), lat: pos ? pos.lat : '', lng: pos ? pos.lng : '',
+          outWorkers: wo.value === '' ? '' : Number(wo.value),
+          inWorkers: wi.value === '' ? '' : Number(wi.value)
+        });
+        if (r && r.ok) { closeModal(); stopPings(); keepAwake(false); arrivedKey = null; await load(); }
+        else S.toast(S.errMsg(r));
+      } catch (e) { S.toast('حصلت مشكلة، جرب تاني'); }
+      finally { go.disabled = false; go.textContent = 'أكّد إنهاء الوردية'; }
+    });
+  }
+
+  function gpsCard() {
+    mapBox = el('div', { id: 'map' });
+    var open = el('a', {
+      class: 'btn ghost sm', target: '_blank', rel: 'noopener', text: 'افتح الخريطة',
+      href: '#'
+    });
+    open.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      var g = gate();
+      var from = lastPos ? (lastPos.lat + ',' + lastPos.lng) : '';
+      window.open('https://www.google.com/maps/dir/?api=1&destination=' + g.lat + ',' + g.lng + (from ? '&origin=' + from : ''), '_blank');
+    });
+    var card = el('section', { class: 'card' }, [
+      el('div', { class: 'row between' }, [el('h2', { class: 'title sm', text: 'مكانك والطريق' }), el('span', { id: 'gpsChip', class: 'chip', text: '…' })]),
+      el('div', { id: 'gpsInfo', class: 'grey', text: 'بندوّر على مكانك…' }),
+      mapBox,
+      el('div', { class: 'row' }, [open])
+    ]);
+    setTimeout(function () { drawMap(); paintGps(); }, 60);
+    return card;
+  }
+
+  function paxCard() {
+    var d = me.driver;
+    var cat = (bootData.cats.filter(function (c) { return c.key === d.carType; })[0] || { seats: 4 });
+    var pax = me.passengers || [];
+    var sh = me.shift;
+    var list = el('div', { class: 'list' });
+    if (!pax.length) list.appendChild(el('div', { class: 'empty', text: 'لسه مضفتش حد' }));
+    pax.forEach(function (p) {
+      list.appendChild(el('div', { class: 'item' }, [
+        el('div', { class: 'grow' }, [el('div', { class: 'nm', text: p.name || '—' }), el('div', { class: 'meta', text: p.phone || '' })]),
+        p.phone ? el('a', { class: 'btn flat sm', href: 'tel:' + p.phone, text: 'اتصل' }) : null,
+        el('button', { class: 'btn ghost sm', type: 'button', text: 'مسح', onclick: function () { delPax(p); } })
+      ]));
+    });
+
+    var nm = el('input', { placeholder: 'اسم الراكب' });
+    var ph = el('input', { placeholder: 'تليفونه', inputmode: 'tel' });
+    var add = el('button', { class: 'btn sm', type: 'button', text: 'ضيف' });
+    add.addEventListener('click', async function () {
+      if (!sh) { S.toast('ابدأ الوردية الأول'); return; }
+      if (!nm.value.trim() || !ph.value.trim()) { S.toast('اكتب الاسم والتليفون'); return; }
+      add.disabled = true;
+      try {
+        var r = await S.api('passengerAdd', {
+          driverId: S.get('driver'), shiftId: sh.id, name: nm.value.trim(), phone: ph.value.trim(), kind: 'pax'
+        });
+        if (r && r.ok) { nm.value = ''; ph.value = ''; await load(); } else S.toast(S.errMsg(r));
+      } catch (e) { S.toast('حصلت مشكلة، جرب تاني'); }
+      finally { add.disabled = false; }
+    });
+
+    async function delPax(p) {
+      if (!window.confirm('تمسح ' + (p.name || 'الراكب') + '؟')) return;
+      try {
+        var r = await S.api('passengerDel', { id: p.id });
+        if (r && r.ok) await load(); else S.toast(S.errMsg(r));
+      } catch (e) { S.toast('حصلت مشكلة، جرب تاني'); }
+    }
+
+    return el('section', { class: 'card' }, [
+      el('div', { class: 'row between' }, [
+        el('h2', { class: 'title sm', text: 'الناس اللي معايا' }),
+        el('span', { class: 'chip ' + (pax.length >= cat.seats ? 'warn' : ''), text: S.arN(pax.length) + ' / ' + S.arN(cat.seats) })
+      ]),
+      list,
+      el('div', { class: 'pax-add' }, [nm, ph]),
+      add
+    ]);
+  }
+
+  function historyCard(days) {
+    var list = el('div', { class: 'list' });
+    if (!days.length) list.appendChild(el('div', { class: 'empty', text: 'مفيش ورديات مسجلة' }));
+    var since = (me && me.driver && me.driver.registeredAt) ? String(me.driver.registeredAt).slice(0, 10) : '';
+    days.forEach(function (d) {
+      var before = since && String(d.date) < since;
+      var state = d.came || d.arrivedAt
+        ? el('span', { class: 'pill ok', text: 'تم التسجيل ' + S.arTime(d.arrivedAt || d.came) })
+        : before ? el('span', { class: 'pill wait', text: '—' })
+          : (d.date === S.today() ? el('span', { class: 'pill wait', text: 'لسه' }) : el('span', { class: 'pill bad', text: 'ما جاش' }));
+      list.appendChild(el('div', { class: 'item' }, [
+        el('div', { class: 'grow' }, [
+          el('div', { class: 'nm', text: S.arDate(d.date) }),
+          el('div', { class: 'meta', text: d.startAt ? ('بدأت ' + S.arTime(d.startAt) + (d.minutes ? ' · ' + S.durText(d.minutes) : '')) : '' })
+        ]),
+        state
+      ]));
+    });
+    return el('section', { class: 'card' }, [el('h2', { class: 'title sm', text: 'ورديتي' }), list]);
+  }
+
+  function openProfile() {
+    var d = me.driver;
+    var cat = (bootData.cats.filter(function (c) { return c.key === d.carType; })[0] || {});
+    var sheet = el('div', { class: 'sheet' }, [
+      el('h2', { class: 'title', text: 'ملفي' }),
+      el('div', { class: 'list' }, [
+        el('div', { class: 'item' }, [el('span', { class: 'grey', text: 'الاسم' }), el('span', { class: 'grow nm', text: d.name })]),
+        el('div', { class: 'item' }, [el('span', { class: 'grey', text: 'التليفون' }), el('span', { class: 'grow nm', text: d.phone || '' })]),
+        el('div', { class: 'item' }, [el('span', { class: 'grey', text: 'العربية' }), el('span', { class: 'grow nm', text: (cat.label || d.carType || '') + ' · ' + (d.plate || '') })]),
+        el('div', { class: 'item' }, [el('span', { class: 'grey', text: 'الخط' }), el('span', { class: 'grow nm', text: 'خط ' + S.arN(d.line || '—') })]),
+        el('div', { class: 'item' }, [el('span', { class: 'grey', text: 'مسجل من' }), el('span', { class: 'grow nm', text: S.arDate(d.registeredAt) })])
+      ]),
+      el('button', { class: 'btn ghost full', type: 'button', text: 'قفل', onclick: function () { closeModal(); } })
+    ]);
+    openModal(sheet);
+  }
+
+  function openModal(node) {
+    var m = el('div', { class: 'modal' }, [node]);
+    m.addEventListener('click', function (e) { if (e.target === m) closeModal(); });
+    document.body.appendChild(m);
+  }
+  function closeModal() {
+    var m = document.querySelector('.modal');
+    if (m) m.remove();
+  }
+
+  function renderHome(days) {
+    if (me && me.driver && !me.driver.line) {
+      return renderPickLine('انت مسجل بس مش على خط لسه', me.driver);
+    }
+    app.replaceChildren(
+      headerCard(),
+      shiftCard(),
+      gpsCard(),
+      paxCard(),
+      historyCard(days || [])
+    );
+    paintGps();
+  }
+
+  /* ============ التحميل ============ */
+  async function load() {
+    try {
+      bootData = bootData || await S.boot();
+      var id = S.get('driver');
+      if (!id) { renderRegister(); return; }
+      var w = await S.api('whoami', { driverId: id });
+      if (!w || !w.ok) {
+        if (w && w.network) return renderRetry();
+        S.del('driver');
+        return renderRegister();
+      }
+      if (w.driver && w.driver.status && w.driver.status !== 'active') {
+        S.del('driver');
+        me = null;
+        return renderRegister('حسابك اتشال من النظام — كلّم الإدارة أو سجّل تاني');
+      }
+      me = w;
+      if (w.shift) { startWatch(); keepAwake(true); startPings(); }
+      else { stopPings(); stopWatch(); keepAwake(false); }
+      var h = { shifts: [] };
+      try { h = await S.api('myhistory', { driverId: id, from: S.addDays(S.today(), -13), to: S.today() }); } catch (e) {}
+      var days = (h && h.shifts) || [];
+      // ضمّ ورديات الأسبوع (مش بس اللي بدأت) عشان «ما جاش» تبان
+      var byDate = {};
+      days.forEach(function (d) { byDate[d.date] = d; });
+      var week = [];
+      for (var i = 6; i >= 0; i--) {
+        var dt = S.addDays(S.today(), -i);
+        week.push(byDate[dt] || { date: dt });
+      }
+      renderHome(week);
+    } catch (e) {
+      renderRetry();
+    }
+  }
+
+  function renderRetry() {
+    var b = el('button', { class: 'btn full', type: 'button', text: 'جرب تاني', onclick: function () { location.reload(); } });
+    app.replaceChildren(el('section', { class: 'card' }, [
+      el('h1', { class: 'title', text: 'مش قادر أوصل للسيرفر' }),
+      el('div', { class: 'grey', text: 'اتأكد إن فيه نت وجرب تاني.' }),
+      b
+    ]));
+  }
+
+  /* ============ تشغيل ============ */
+  dogTimer = setInterval(function () { paintGps(); }, 20000);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  load();
+})();
+</script>
+</body>
+</html>

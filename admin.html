@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#12141a">
+<title>الإدارة — Speed OS</title>
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="core.css">
+<style>
+  .slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px}
+  .nav{display:flex;gap:8px;flex-wrap:wrap;padding:2px}
+  .nav a,.nav button{font:inherit;font-size:14px;font-weight:700;border:1px solid var(--line);background:#fff;border-radius:999px;padding:8px 14px;text-decoration:none;color:var(--ink2);cursor:pointer}
+  .nav .on{background:#12141a;color:#fff;border-color:#12141a}
+</style>
+</head>
+<body>
+<div id="app" class="wrap wide"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="core.js"></script>
+<script>
+(function () {
+  'use strict';
+  var S = window.SPEED, el = S.el, app = document.getElementById('app');
+  var state = { token: S.get('admin', ''), data: null, tab: 'home', busy: false };
+  var MAP = null, marks = [];
+
+  /* ---------- دخول ---------- */
+  function login(msg) {
+    var pw = el('input', { type: 'password', placeholder: 'كلمة مرور الإدارة', inputmode: 'numeric' });
+    var go = el('button', { class: 'btn full', type: 'button', text: 'دخول' });
+    function submit() {
+      var v = pw.value.trim();
+      if (!v) return;
+      state.token = v; S.set('admin', v); go.disabled = true; go.textContent = 'بندخل…'; load();
+    }
+    go.addEventListener('click', submit);
+    pw.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+    app.replaceChildren(
+      el('div', { class: 'head' }, [el('img', { src: 'logo.png', alt: '' }), el('div', { class: 'who' }, [el('b', { text: 'Speed' }), el('span', { text: 'لوحة الإدارة' })])]),
+      el('section', { class: 'card' }, [
+        el('h1', { class: 'title', text: 'دخول الإدارة' }),
+        msg ? el('div', { class: 'chip bad', text: msg }) : null,
+        pw, go
+      ])
+    );
+    pw.focus();
+  }
+
+  /* ---------- أدوات ---------- */
+  function catLabel(key) {
+    var c = (state.data && state.data.cats || []).filter(function (x) { return x.key === key; })[0];
+    return c ? c.label : (key || '');
+  }
+  function lineName(no) {
+    var l = ((state.data && state.data.lines) || []).filter(function (x) { return String(x.no) === String(no); })[0];
+    return l ? l.name : '';
+  }
+  function driverById(id) {
+    return (state.data.drivers || []).filter(function (d) { return String(d.id) === String(id); })[0] || null;
+  }
+
+  /* ---------- نظرة عامة ---------- */
+  function homeTab() {
+    var d = state.data, c = d.counts || {};
+    var onShift = (d.drivers || []).filter(function (x) { return x.lat != null; }).length;
+    var mapBox = el('div', { id: 'map' });
+    var card = el('section', { class: 'card' }, [
+      el('h2', { class: 'title sm', text: 'نظرة سريعة' }),
+      el('div', { class: 'grid three' }, [
+        el('div', { class: 'kpi' }, [el('b', { text: S.arN(c.drivers || 0) }), el('span', { text: 'سواقين' })]),
+        el('div', { class: 'kpi' }, [el('b', { text: S.arN(c.arrived || 0) }), el('span', { text: 'وصلوا النهاردة' })]),
+        el('div', { class: 'kpi' }, [el('b', { text: S.arN(d.slotCount || 0) }), el('span', { text: 'خانة/خط' })])
+      ]),
+      el('div', { class: 'hr' }),
+      el('div', { class: 'row between' }, [el('h2', { class: 'title sm', text: 'السواقين على الخريطة' }), el('span', { class: 'chip', text: S.arN(onShift) + ' بسواق' })]),
+      mapBox
+    ]);
+    setTimeout(function () { drawMap(mapBox); }, 80);
+    return card;
+  }
+
+  function drawMap(box) {
+    if (!window.L || !box) return;
+    var list = (state.data.drivers || []).filter(function (x) { return x.lat != null && x.lng != null; });
+    var center = list.length ? [list[0].lat, list[0].lng] : [30.87205, 29.60725];
+    if (MAP) { MAP.remove(); MAP = null; }
+    MAP = L.map(box, { attributionControl: false }).setView(center, list.length ? 12 : 11);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(MAP);
+    (state.data.factories || []).forEach(function (f) {
+      L.circleMarker([+f.lat, +f.lng], { radius: 8, color: '#0f7a3d', fillColor: '#0f7a3d', fillOpacity: .9 })
+        .addTo(MAP).bindTooltip(f.name || f.code);
+    });
+    marks = list.map(function (x) {
+      return L.circleMarker([+x.lat, +x.lng], { radius: 7, color: '#12141a', fillColor: '#12141a', fillOpacity: .85 })
+        .addTo(MAP).bindTooltip(x.name + ' · خط ' + S.arN(x.line || '—') + (x.ts ? ' · ' + S.ago(x.ts) : ''));
+    });
+    setTimeout(function () { if (MAP) MAP.invalidateSize(); }, 120);
+  }
+
+  /* ---------- السواقين ---------- */
+  function driversTab() {
+    var rows = (state.data.drivers || []).slice().sort(function (a, b) {
+      return String(a.line || 'zz').localeCompare(String(b.line || 'zz'), 'ar');
+    });
+    var tbody = el('tbody');
+    if (!rows.length) {
+      tbody.appendChild(el('tr', {}, [el('td', { colspan: '6', class: 'empty', text: 'مفيش سواقين مسجلين' })]));
+    }
+    rows.forEach(function (d) {
+      tbody.appendChild(el('tr', {}, [
+        el('td', {}, [el('div', { class: 'nm', text: d.name || '—' }), el('div', { class: 'small', text: d.plate || '' })]),
+        el('td', { class: 'mono' }, [d.id || '']),
+        el('td', { text: 'خط ' + S.arN(d.line || '—') }),
+        el('td', { text: catLabel(d.carType) }),
+        el('td', { class: 'small', text: d.ts ? S.ago(d.ts) : '—' }),
+        el('td', {}, [el('div', { class: 'row' }, [
+          el('button', { class: 'btn flat sm', type: 'button', text: 'السجل', onclick: function () { openSheet(d); } }),
+          el('button', { class: 'btn ghost sm', type: 'button', text: 'حذف', onclick: function () { removeDriver(d); } })
+        ])])
+      ]));
+    });
+    return el('section', { class: 'card tight' }, [
+      el('div', { class: 'row between' }, [el('h2', { class: 'title sm', text: 'السواقين' }), el('span', { class: 'chip', text: S.arN(rows.length) })]),
+      el('div', { class: 'scroll' }, [el('table', { class: 'tbl' }, [
+        el('thead', {}, [el('tr', {}, ['السواق', 'الرقم', 'الخط', 'العربية', 'آخر ظهور', ''].map(function (h) { return el('th', { text: h }); }))]),
+        tbody
+      ])])
+    ]);
+  }
+
+  async function removeDriver(d) {
+    if (!window.confirm('تحذف ' + d.name + ' نهائي؟')) return;
+    try {
+      var r = await S.api('driverDelete', { token: state.token, driverId: d.id });
+      if (r && r.ok) { S.toast('اتحذف'); load(); } else S.toast(S.errMsg(r));
+    } catch (e) { S.toast('حصلت مشكلة'); }
+  }
+
+  async function openSheet(d) {
+    var sheet = el('div', { class: 'sheet' }, [el('h2', { class: 'title', text: d.name }), el('div', { class: 'empty', text: 'بنجيب السجل…' })]);
+    openModal(sheet);
+    try {
+      var r = await S.api('driverSheet', { token: state.token, driverId: d.id });
+      var shifts = (r && r.shifts) || [];
+      var body = el('div', { class: 'list' });
+      if (!shifts.length) body.appendChild(el('div', { class: 'empty', text: 'مفيش ورديات مسجلة' }));
+      shifts.slice(0, 30).forEach(function (sh) {
+        body.appendChild(el('div', { class: 'item' }, [
+          el('div', { class: 'grow' }, [
+            el('div', { class: 'nm', text: S.arDate(sh.date) }),
+            el('div', { class: 'meta', text: 'بدأت ' + S.arTime(sh.startAt) + (sh.endAt ? ' · قفلت ' + S.arTime(sh.endAt) : ' · مفتوحة') })
+          ]),
+          el('span', { class: 'pill ' + (sh.arrivedAt || sh.came ? 'ok' : 'bad'), text: sh.arrivedAt || sh.came ? ('تم التسجيل ' + S.arTime(sh.arrivedAt || sh.came)) : 'ما جاش' })
+        ]));
+      });
+      sheet.replaceChildren(
+        el('h2', { class: 'title', text: d.name }),
+        el('div', { class: 'small', text: 'خط ' + S.arN(d.line || '—') + ' · ' + (d.plate || '') }),
+        body,
+        el('button', { class: 'btn ghost full', type: 'button', text: 'قفل', onclick: closeModal })
+      );
+    } catch (e) { S.toast('حصلت مشكلة'); }
+  }
+
+  /* ---------- الخانات ---------- */
+  function slotsTab() {
+    var slots = state.data.slots || [];
+    var groups = {};
+    slots.forEach(function (s) { (groups[s.category] = groups[s.category] || []).push(s); });
+    var cards = Object.keys(groups).map(function (k) {
+      var grid = el('div', { class: 'slots' });
+      groups[k].forEach(function (s) { grid.appendChild(slotCard(s)); });
+      return el('section', { class: 'card' }, [
+        el('div', { class: 'row between' }, [el('h2', { class: 'title sm', text: catLabel(k) }), el('span', { class: 'chip', text: S.arN(groups[k].length) + ' خط' })]),
+        grid
+      ]);
+    });
+    return el('div', { class: 'grid' }, cards);
+  }
+
+  function slotCard(s) {
+    var free = !s.driverId;
+    var card = el('div', { class: 'slot' + (s.came ? ' here' : '') }, [
+      el('div', { class: 'row between' }, [el('span', { class: 'no', text: 'خط ' + S.arN(s.no) }), s.came ? el('span', { class: 'pill ok', text: 'وصل ' + S.arTime(s.startAt) }) : el('span', { class: 'pill ' + (free ? 'wait' : 'bad'), text: free ? 'فاضي' : 'مسند' })]),
+      el('div', { class: 'dr', text: s.driver || 'مفيش سواق' }),
+      el('div', { class: 'small', text: [s.s1, s.s2, s.s3].filter(Boolean).map(function (x) { return S.arTime(x); }).join(' · ') }),
+      free
+        ? el('button', { class: 'btn ghost sm', type: 'button', text: 'أسند سواق', onclick: function () { assignDialog(s); } })
+        : el('button', { class: 'btn flat sm', type: 'button', text: 'شيل السواق', onclick: function () { unassign(s); } })
+    ]);
+    return card;
+  }
+
+  async function unassign(s) {
+    if (!window.confirm('تشيل ' + (s.driver || 'السواق') + ' من خط ' + s.no + '؟')) return;
+    try {
+      var r = await S.api('unassign', { token: state.token, driverId: s.driverId });
+      if (r && r.ok) { S.toast('اتشال'); load(); } else S.toast(S.errMsg(r));
+    } catch (e) { S.toast('حصلت مشكلة'); }
+  }
+
+  function assignDialog(s) {
+    var free = (state.data.drivers || []).filter(function (d) { return !d.line || String(d.line) === String(s.no); });
+    if (!free.length) { S.toast('مفيش سواقين متاحين — سجّل سواق جديد الأول'); return; }
+    var sel = el('select', {}, free.map(function (d) {
+      return el('option', { value: d.id, text: d.name + ' — ' + (d.plate || '') });
+    }));
+    var plate = el('input', { placeholder: 'لوحة العربية', value: (free[0] && free[0].plate) || '' });
+    var go = el('button', { class: 'btn full', type: 'button', text: 'أسند' });
+    go.addEventListener('click', async function () {
+      go.disabled = true;
+      try {
+        var r = await S.api('assign', { token: state.token, driverId: sel.value, line: s.no, carType: s.category, plate: plate.value.trim() });
+        if (r && r.ok) { S.toast('اتعيّن'); closeModal(); load(); } else S.toast(S.errMsg(r));
+      } catch (e) { S.toast('حصلت مشكلة'); }
+      finally { go.disabled = false; }
+    });
+    openModal(el('div', { class: 'sheet' }, [
+      el('h2', { class: 'title', text: 'أسند خط ' + S.arN(s.no) }),
+      el('div', { class: 'f' }, [el('span', { text: 'السواق' }), sel]),
+      el('div', { class: 'f' }, [el('span', { text: 'لوحة العربية' }), plate]),
+      go,
+      el('button', { class: 'btn ghost full', type: 'button', text: 'إلغاء', onclick: closeModal })
+    ]));
+  }
+
+  /* ---------- الأسعار ---------- */
+  function pricesTab() {
+    var box = el('div', { class: 'grid' }, [el('div', { class: 'empty', text: 'بنجيب الأسعار…' })]);
+    var inputs = [];
+    S.setting('prices').then(function (saved) {
+      saved = saved || {};
+      var slots = state.data.slots || [];
+      var grid = el('div', { class: 'list' });
+      slots.forEach(function (sl) {
+        var inp = el('input', { inputmode: 'decimal', placeholder: '—', value: saved[sl.no] != null ? saved[sl.no] : '' });
+        inputs.push({ no: sl.no, inp: inp });
+        grid.appendChild(el('div', { class: 'item' }, [
+          el('div', { class: 'grow' }, [el('div', { class: 'nm', text: 'خط ' + S.arN(sl.no) + (lineName(sl.no) ? ' — ' + lineName(sl.no) : '') }), el('div', { class: 'meta', text: catLabel(sl.category) })]),
+          el('div', { style: { width: '110px' } }, [inp])
+        ]));
+      });
+      var save = el('button', { class: 'btn full', type: 'button', text: 'احفظ الأسعار' });
+      save.addEventListener('click', async function () {
+        save.disabled = true;
+        var out = {};
+        inputs.forEach(function (x) {
+          var v = String(x.inp.value).trim();
+          if (v !== '' && !isNaN(Number(v))) out[x.no] = Number(v);
+        });
+        try {
+          var r = await S.api('saveSetting', { token: state.token, key: 'prices', value: JSON.stringify(out) });
+          if (r && r.ok) S.toast('اتحفظت'); else S.toast('حصلت مشكلة');
+        } catch (e) { S.toast('حصلت مشكلة'); }
+        finally { save.disabled = false; }
+      });
+      box.replaceChildren(
+        el('div', { class: 'note', text: 'السعر بيتحسب لكل وردية على الخط. لو سبت الخانة فاضية، الخط بيتحسب من غير فلوس.' }),
+        el('section', { class: 'card tight' }, [grid]),
+        save
+      );
+    });
+    return box;
+  }
+
+  /* ---------- التنبيهات ---------- */
+  function alertsTab() {
+    var list = (state.data.alerts || []).slice().reverse();
+    var body = el('div', { class: 'list' });
+    if (!list.length) body.appendChild(el('div', { class: 'empty', text: 'مفيش تنبيهات' }));
+    list.slice(0, 60).forEach(function (a) {
+      body.appendChild(el('div', { class: 'item' }, [
+        el('div', { class: 'grow' }, [
+          el('div', { class: 'nm', text: a.text || a.kind || '' }),
+          el('div', { class: 'meta', text: (a.ts ? S.arDate(a.ts) + ' · ' + S.arTime(a.ts) : '') + (a.ack ? ' · اتقري' : '') })
+        ]),
+        el('span', { class: 'pill ' + (a.ack ? 'wait' : 'bad'), text: a.ack ? 'مقروء' : 'جديد' })
+      ]));
+    });
+    var ack = el('button', { class: 'btn full ghost', type: 'button', text: 'علّم الكل كمقروء' });
+    ack.addEventListener('click', async function () {
+      ack.disabled = true;
+      try {
+        var r = await S.api('alertAck', { token: state.token });
+        if (r && r.ok) { S.toast('تمام'); load(); } else S.toast('حصلت مشكلة');
+      } catch (e) { S.toast('حصلت مشكلة'); }
+      finally { ack.disabled = false; }
+    });
+    return el('section', { class: 'card' }, [el('h2', { class: 'title sm', text: 'التنبيهات' }), body, ack]);
+  }
+
+  /* ---------- الإعدادات ---------- */
+  function settingsTab() {
+    var facs = (state.data.factories || []).map(function (f) { return Object.assign({}, f); });
+    var inputs = [];
+    var rows = facs.map(function (f, i) {
+      var lat = el('input', { value: f.lat, inputmode: 'decimal' });
+      var lng = el('input', { value: f.lng, inputmode: 'decimal' });
+      var rad = el('input', { value: f.radius, inputmode: 'numeric' });
+      inputs.push({ f: f, lat: lat, lng: lng, rad: rad });
+      return el('div', { class: 'card tight' }, [
+        el('b', { text: f.name || f.code }),
+        el('div', { class: 'grid three' }, [
+          el('div', { class: 'f' }, [el('span', { class: 'small', text: 'خط العرض' }), lat]),
+          el('div', { class: 'f' }, [el('span', { class: 'small', text: 'خط الطول' }), lng]),
+          el('div', { class: 'f' }, [el('span', { class: 'small', text: 'نصف القطر (متر)' }), rad])
+        ])
+      ]);
+    });
+    var saveGates = el('button', { class: 'btn full', type: 'button', text: 'احفظ بوابات المصانع' });
+    saveGates.addEventListener('click', async function () {
+      saveGates.disabled = true;
+      var out = inputs.map(function (x) {
+        return { code: x.f.code, name: x.f.name, lat: Number(x.lat.value), lng: Number(x.lng.value), radius: Number(x.rad.value) || 150 };
+      });
+      try {
+        var r = await S.api('saveSetting', { token: state.token, key: 'gates', value: JSON.stringify(out) });
+        if (r && r.ok) S.toast('اتحفظت'); else S.toast('حصلت مشكلة');
+      } catch (e) { S.toast('حصلت مشكلة'); }
+      finally { saveGates.disabled = false; }
+    });
+
+    var np = el('input', { type: 'password', placeholder: 'كلمة المرور الجديدة', inputmode: 'numeric' });
+    var savePw = el('button', { class: 'btn full ghost', type: 'button', text: 'غيّر كلمة المرور' });
+    savePw.addEventListener('click', async function () {
+      var v = np.value.trim();
+      if (v.length < 4) { S.toast('٤ أرقام على الأقل'); return; }
+      savePw.disabled = true;
+      try {
+        var r = await S.api('passChange', { token: state.token, newAdmin: v });
+        if (r && r.ok) { state.token = v; S.set('admin', v); S.toast('اتغيرت'); np.value = ''; }
+        else S.toast(S.errMsg(r));
+      } catch (e) { S.toast('حصلت مشكلة'); }
+      finally { savePw.disabled = false; }
+    });
+
+    return el('div', { class: 'grid' }, [
+      el('section', { class: 'card' }, [
+        el('h2', { class: 'title sm', text: 'بوابات المصانع' }),
+        el('div', { class: 'note', text: 'الوصول بيتسجل أوتوماتيك لما السواق يدخل في نصف القطر ده.' }),
+        el('div', { class: 'grid' }, rows),
+        saveGates
+      ]),
+      el('section', { class: 'card' }, [
+        el('h2', { class: 'title sm', text: 'كلمة مرور الإدارة' }),
+        np, savePw
+      ])
+    ]);
+  }
+
+  /* ---------- الهيكل ---------- */
+  function openModal(node) {
+    var m = el('div', { class: 'modal' }, [node]);
+    m.addEventListener('click', function (e) { if (e.target === m) closeModal(); });
+    document.body.appendChild(m);
+  }
+  function closeModal() { var m = document.querySelector('.modal'); if (m) m.remove(); }
+
+  var TABS = [
+    { k: 'home', t: 'نظرة سريعة' },
+    { k: 'drivers', t: 'السواقين' },
+    { k: 'slots', t: 'الخطوط' },
+    { k: 'prices', t: 'الأسعار' },
+    { k: 'alerts', t: 'التنبيهات' },
+    { k: 'settings', t: 'الإعدادات' }
+  ];
+
+  function render() {
+    if (!state.data) return;
+    var newAlerts = (state.data.alerts || []).filter(function (a) { return !a.ack; }).length;
+    var nav = el('div', { class: 'nav' }, TABS.map(function (t) {
+      return el('button', {
+        class: state.tab === t.k ? 'on' : '', type: 'button',
+        text: t.t + (t.k === 'alerts' && newAlerts ? ' (' + S.arN(newAlerts) + ')' : ''),
+        onclick: function () { state.tab = t.k; render(); }
+      });
+    }).concat([
+      el('a', { href: 'factory.html', text: 'صفحة المصنع' }),
+      el('a', { href: 'accounts.html', text: 'الحسابات' }),
+      el('button', { type: 'button', text: 'خروج', onclick: function () { S.del('admin'); state.token = ''; state.data = null; login(''); } })
+    ]));
+
+    var body = state.tab === 'prices' ? pricesTab()
+      : state.tab === 'drivers' ? driversTab()
+      : state.tab === 'slots' ? slotsTab()
+        : state.tab === 'alerts' ? alertsTab()
+          : state.tab === 'settings' ? settingsTab()
+            : homeTab();
+
+    app.replaceChildren(
+      el('div', { class: 'head' }, [
+        el('img', { src: 'logo.png', alt: '' }),
+        el('div', { class: 'who grow' }, [el('b', { text: 'لوحة الإدارة' }), el('span', { text: S.arDate(state.data.today) + ' · ' + S.arTime(state.data.now) })]),
+        el('button', { class: 'btn flat sm', type: 'button', text: 'تحديث', onclick: function () { load(); } })
+      ]),
+      nav,
+      body
+    );
+  }
+
+  async function load() {
+    if (!state.token) return login('');
+    try {
+      var b = await S.boot();
+      var d = await S.api('admin', { token: state.token });
+      if (!d || !d.ok) { S.del('admin'); state.token = ''; state.data = null; login((d && d.error) ? 'كلمة المرور غلط' : 'مش قادر أجيب البيانات'); return; }
+      d.cats = (d.cats || (b && b.cats) || []);
+      d.lines = (b && b.lines) || [];
+      d.factories = (d.factories || (b && b.factories) || []);
+      state.data = d;
+      render();
+    } catch (e) {
+      if (!state.data) login('مش قادر أوصل للسيرفر');
+    }
+  }
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  load();
+})();
+</script>
+</body>
+</html>

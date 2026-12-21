@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#12141a">
+<title>المصنع — Speed OS</title>
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="core.css">
+<style>
+  .line-row{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:12px;background:#fff}
+  .line-row.in{border-color:var(--okline);background:var(--okbg)}
+  .line-row .no{font-weight:700;min-width:64px}
+  .line-row .who{flex:1;min-width:0}
+  .line-row .who b{display:block;font-size:16px}
+  .line-row .who span{display:block;color:var(--ink3);font-size:13px}
+  .visits{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+  .visits div{font-size:13px;color:var(--ink2)}
+  .switch{display:flex;gap:8px;flex-wrap:wrap}
+  .switch button{font:inherit;font-size:14px;font-weight:700;border:1px solid var(--line);background:#fff;border-radius:999px;padding:8px 14px;cursor:pointer;color:var(--ink2)}
+  .switch button.on{background:#12141a;color:#fff;border-color:#12141a}
+  @media(min-width:900px){ .wrap{max-width:900px} }
+</style>
+</head>
+<body>
+<div id="app" class="wrap"></div>
+<script src="core.js"></script>
+<script>
+(function () {
+  'use strict';
+  var S = window.SPEED, el = S.el, app = document.getElementById('app');
+  var st = { code: S.get('factory', ''), date: S.today(), mode: 'day', only: false, rows: [], fac: null, busy: false };
+
+  function codeScreen(msg) {
+    var inp = el('input', { placeholder: 'كود المصنع (مثال: F5-1210)', value: st.code || '' });
+    var go = el('button', { class: 'btn full', type: 'button', text: 'دخول' });
+    function submit() {
+      var v = inp.value.trim();
+      if (!v) return;
+      st.code = v; S.set('factory', v); go.disabled = true; go.textContent = 'بندخل…'; load();
+    }
+    go.addEventListener('click', submit);
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+    app.replaceChildren(
+      el('div', { class: 'head' }, [el('img', { src: 'logo.png', alt: '' }), el('div', { class: 'who' }, [el('b', { text: 'Speed' }), el('span', { text: 'صفحة المصنع' })])]),
+      el('section', { class: 'card' }, [
+        el('h1', { class: 'title', text: 'ادخل كود المصنع' }),
+        msg ? el('div', { class: 'chip bad', text: msg }) : null,
+        inp, go
+      ])
+    );
+    inp.focus();
+  }
+
+  function rangeFor(mode) {
+    if (mode === 'week') return { from: S.addDays(st.date, -6), to: st.date };
+    if (mode === 'month') return { from: S.addDays(st.date, -29), to: st.date };
+    return { date: st.date };
+  }
+
+  async function fetchRows() {
+    var p = { code: st.code };
+    var r = rangeFor(st.mode);
+    if (r.date) p.date = r.date; else { p.from = r.from; p.to = r.to; }
+    var w = await S.api('factory', p);
+    if (!w || !w.ok) throw new Error((w && w.error) || 'fail');
+    st.rows = w.rows || [];
+    st.fac = w.factory || st.fac;
+    st.lastRange = w;
+  }
+
+  function header() {
+    var dateInp = el('input', { type: 'date', value: st.date, onchange: function () { st.date = this.value || S.today(); load(); } });
+    var sw = el('div', { class: 'switch' }, [
+      el('button', { class: st.mode === 'day' ? 'on' : '', type: 'button', text: 'يوم', onclick: function () { st.mode = 'day'; load(); } }),
+      el('button', { class: st.mode === 'week' ? 'on' : '', type: 'button', text: 'آخر أسبوع', onclick: function () { st.mode = 'week'; load(); } }),
+      el('button', { class: st.mode === 'month' ? 'on' : '', type: 'button', text: 'آخر شهر', onclick: function () { st.mode = 'month'; load(); } })
+    ]);
+    return el('section', { class: 'card tight' }, [
+      el('div', { class: 'row between' }, [
+        el('div', { class: 'grow' }, [el('b', { text: (st.fac && st.fac.name) || st.code }), el('div', { class: 'small', text: 'كود: ' + st.code })]),
+        el('button', { class: 'btn flat sm', type: 'button', text: 'تحديث', onclick: function () { load(); } })
+      ]),
+      sw,
+      el('div', { class: 'f' }, [el('span', { class: 'small', text: 'التاريخ' }), dateInp])
+    ]);
+  }
+
+  function dayView() {
+    var rows = st.rows;
+    var came = rows.filter(function (r) { return r.came; }).length;
+    var shown = st.only ? rows.filter(function (r) { return r.came; }) : rows;
+    var list = el('div', { class: 'list' });
+    if (!shown.length) list.appendChild(el('div', { class: 'empty', text: 'مفيش خطوط بالحالة دي' }));
+    shown.forEach(function (r) {
+      var chip = !r.driver
+        ? el('span', { class: 'pill wait', text: 'مفيش سواق' })
+        : r.came
+          ? el('span', { class: 'pill ok', text: 'تم التسجيل ' + S.arTime(r.arrivedAt) })
+          : (st.date === S.today() ? el('span', { class: 'pill wait', text: 'لسه' }) : el('span', { class: 'pill bad', text: 'ما جاش' }));
+      list.appendChild(el('div', { class: 'line-row' + (r.came ? ' in' : '') }, [
+        el('div', { class: 'no', text: 'خط ' + S.arN(r.no) }),
+        el('div', { class: 'who' }, [
+          el('b', { text: r.name || '' }),
+          r.driver ? el('span', { text: [r.driver, r.car].filter(Boolean).join(' · ') }) : null
+        ]),
+        el('div', { class: 'row', style: { gap: '6px' } }, [
+          r.gate ? el('span', { class: 'small', text: r.gate }) : null,
+          chip
+        ])
+      ]));
+    });
+
+    return el('div', { class: 'grid' }, [
+      el('section', { class: 'card tight' }, [
+        el('div', { class: 'row between' }, [
+          el('span', { class: 'grey', text: 'وصلوا النهاردة' }),
+          el('b', { class: 'big', text: S.arN(came) + ' من ' + S.arN(rows.length) })
+        ]),
+        el('div', { class: 'switch' }, [
+          el('button', { class: st.only ? '' : 'on', type: 'button', text: 'كل الخطوط', onclick: function () { st.only = false; render(); } }),
+          el('button', { class: st.only ? 'on' : '', type: 'button', text: 'اللي وصلوا بس', onclick: function () { st.only = true; render(); } })
+        ])
+      ]),
+      el('section', { class: 'card tight' }, [list])
+    ]);
+  }
+
+  function rangeView() {
+    var rows = st.rows.filter(function (r) { return (r.visits || []).length || r.days; });
+    var list = el('div', { class: 'list' });
+    if (!rows.length) list.appendChild(el('div', { class: 'empty', text: 'مفيش وصولات في الفترة دي' }));
+    rows.forEach(function (r) {
+      var v = (r.visits || []).slice().sort(function (a, b) { return String(a.day + a.time).localeCompare(String(b.day + b.time)); });
+      var visits = el('div', { class: 'visits' }, v.slice(0, 12).map(function (x) {
+        return el('div', { text: '• ' + S.shortDate(x.day) + ' — ' + S.arTime(x.time) + (x.driver ? ' · ' + x.driver : '') + (x.gate ? ' · ' + x.gate : '') });
+      }).concat(v.length > 12 ? [el('div', { class: 'small', text: '… و' + S.arN(v.length - 12) + ' وصول تاني' })] : []));
+      list.appendChild(el('div', { class: 'line-row in' }, [
+        el('div', { class: 'no', text: 'خط ' + S.arN(r.no) }),
+        el('div', { class: 'who' }, [
+          el('b', { text: r.name || '' }),
+          el('span', { text: 'أيام: ' + S.arN(r.days || 0) + ' · ورديات: ' + S.arN(r.shifts || 0) }),
+          visits
+        ])
+      ]));
+    });
+    return el('section', { class: 'card tight' }, [list]);
+  }
+
+  function render() {
+    app.replaceChildren(
+      el('div', { class: 'head' }, [
+        el('img', { src: 'logo.png', alt: '' }),
+        el('div', { class: 'who grow' }, [el('b', { text: 'صفحة المصنع' }), el('span', { text: S.arDate(st.date) })]),
+        el('button', { class: 'btn flat sm', type: 'button', text: 'تغيير الكود', onclick: function () { st.code = ''; S.del('factory'); codeScreen(''); } })
+      ]),
+      header(),
+      st.mode === 'day' ? dayView() : rangeView()
+    );
+  }
+
+  async function load() {
+    if (!st.code) return codeScreen('');
+    try {
+      await fetchRows();
+      render();
+    } catch (e) {
+      if (!st.fac) { S.del('factory'); st.code = ''; return codeScreen('الكود مش معروف'); }
+      S.toast('مش قادر أجيب البيانات، جرب تاني');
+      render();
+    }
+  }
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  load();
+})();
+</script>
+</body>
+</html>

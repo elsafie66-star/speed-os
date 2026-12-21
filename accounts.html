@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#12141a">
+<title>الحسابات — Speed OS</title>
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="core.css">
+</head>
+<body>
+<div id="app" class="wrap wide"></div>
+<script src="core.js"></script>
+<script>
+(function () {
+  'use strict';
+  var S = window.SPEED, el = S.el, app = document.getElementById('app');
+  var st = { token: S.get('admin', ''), from: S.today().slice(0, 8) + '01', to: S.today(), data: null, prices: null, busy: false };
+
+  function login(msg) {
+    var pw = el('input', { type: 'password', placeholder: 'كلمة مرور الحسابات', inputmode: 'numeric' });
+    var go = el('button', { class: 'btn full', type: 'button', text: 'دخول' });
+    function submit() {
+      var v = pw.value.trim();
+      if (!v) return;
+      st.token = v; go.disabled = true; go.textContent = 'بندخل…'; load();
+    }
+    go.addEventListener('click', submit);
+    pw.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+    app.replaceChildren(
+      el('div', { class: 'head' }, [el('img', { src: 'logo.png', alt: '' }), el('div', { class: 'who' }, [el('b', { text: 'Speed' }), el('span', { text: 'الحسابات' })])]),
+      el('section', { class: 'card' }, [el('h1', { class: 'title', text: 'دخول الحسابات' }), msg ? el('div', { class: 'chip bad', text: msg }) : null, pw, go])
+    );
+    pw.focus();
+  }
+
+  function priceOf(line) {
+    var p = st.prices || {};
+    var v = p[line];
+    return (v == null || v === '') ? null : Number(v);
+  }
+
+  function table() {
+    var rows = (st.data && st.data.rows) || [];
+    var withMoney = !!(st.prices && Object.keys(st.prices).length);
+    if (!rows.length) return el('div', { class: 'empty', text: 'مفيش حركة في الفترة دي' });
+    var tot = { days: 0, shifts: 0, pax: 0, out: 0, back: 0, money: 0 };
+    var tbody = el('tbody');
+    rows.forEach(function (r) {
+      tot.days += +r.days || 0; tot.shifts += +r.shifts || 0;
+      tot.pax += +r.passengers || 0; tot.out += +r.workers || 0; tot.back += +r.workersIn || 0;
+      var pr = priceOf(r.line);
+      var amount = pr == null ? null : pr * (+r.shifts || 0);
+      if (amount != null) tot.money += amount;
+      tbody.appendChild(el('tr', {}, [
+        el('td', {}, [el('div', { class: 'nm', text: r.name || '—' }), el('div', { class: 'small', text: 'خط ' + S.arN(r.line || '—') })]),
+        el('td', { class: 'mono', text: S.arN(r.days || 0) }),
+        el('td', { class: 'mono', text: S.arN(r.shifts || 0) }),
+        el('td', { class: 'mono', text: S.arN(r.passengers || 0) }),
+        el('td', { class: 'mono', text: S.arN(r.workers || 0) }),
+        el('td', { class: 'mono', text: S.arN(r.workersIn || 0) }),
+        withMoney ? el('td', { class: 'mono', text: amount == null ? '—' : S.arN(amount.toLocaleString('en-US')) + ' ج' }) : null
+      ]));
+    });
+    tbody.appendChild(el('tr', {}, [
+      el('td', {}, [el('b', { text: 'الإجمالي' })]),
+      el('td', { class: 'mono' }, [el('b', { text: S.arN(tot.days) })]),
+      el('td', { class: 'mono' }, [el('b', { text: S.arN(tot.shifts) })]),
+      el('td', { class: 'mono' }, [el('b', { text: S.arN(tot.pax) })]),
+      el('td', { class: 'mono' }, [el('b', { text: S.arN(tot.out) })]),
+      el('td', { class: 'mono' }, [el('b', { text: S.arN(tot.back) })]),
+      withMoney ? el('td', { class: 'mono' }, [el('b', { text: S.arN(tot.money.toLocaleString('en-US')) + ' ج' })]) : null
+    ]));
+    return el('div', { class: 'scroll' }, [el('table', { class: 'tbl' }, [
+      el('thead', {}, [el('tr', {}, ['السواق', 'أيام', 'ورديات', 'ركاب', 'نزلوا', 'رجعوا'].concat(withMoney ? ['القيمة'] : []).map(function (h) { return el('th', { text: h }); }))]),
+      tbody
+    ])]);
+  }
+
+  function render() {
+    var from = el('input', { type: 'date', value: st.from, onchange: function () { st.from = this.value; load(); } });
+    var to = el('input', { type: 'date', value: st.to, onchange: function () { st.to = this.value; load(); } });
+    var close = el('button', { class: 'btn full ghost', type: 'button', text: 'اقفل الفترة دي' });
+    close.addEventListener('click', async function () {
+      if (!window.confirm('تقفل الفترة من ' + st.from + ' لـ ' + st.to + '؟')) return;
+      close.disabled = true;
+      try {
+        var r = await S.api('settleClose', { token: st.token, from: st.from, to: st.to });
+        if (r && r.ok) { S.toast('اتقفلت'); load(); } else S.toast(S.errMsg(r));
+      } catch (e) { S.toast('حصلت مشكلة'); }
+      finally { close.disabled = false; }
+    });
+
+    app.replaceChildren(
+      el('div', { class: 'head' }, [
+        el('img', { src: 'logo.png', alt: '' }),
+        el('div', { class: 'who grow' }, [el('b', { text: 'الحسابات' }), el('span', { text: (st.data && st.data.closed) ? 'الفترة مقفولة' : 'الفترة مفتوحة' })]),
+        el('a', { class: 'btn flat sm', href: 'admin.html', text: 'الإدارة' })
+      ]),
+      el('section', { class: 'card tight' }, [
+        el('div', { class: 'grid two' }, [
+          el('div', { class: 'f' }, [el('span', { class: 'small', text: 'من' }), from]),
+          el('div', { class: 'f' }, [el('span', { class: 'small', text: 'إلى' }), to])
+        ]),
+        el('div', { class: 'note', text: (st.prices && Object.keys(st.prices).length)
+          ? 'الفلوس محسوبة على سعر الوردية المحدد لكل خط في تاب الأسعار.'
+          : 'الأسعار لسه متحددتش، فالحساب بيعد الورديات والركاب والعمال بس من غير فلوس.' })
+      ]),
+      el('section', { class: 'card tight' }, [table()]),
+      close
+    );
+  }
+
+  async function load() {
+    if (!st.token) return login('');
+    try {
+      var r = await S.api('accounts', { token: st.token, from: st.from, to: st.to });
+      if (!r || !r.ok) { st.token = ''; st.data = null; return login((r && r.error) ? 'كلمة المرور غلط' : 'مش قادر أجيب البيانات'); }
+      st.data = r;
+      if (st.prices === null) { try { st.prices = await S.setting('prices') || {}; } catch (e) { st.prices = {}; } }
+      render();
+    } catch (e) {
+      if (!st.data) return login('مش قادر أوصل للسيرفر');
+      S.toast('مش قادر أحدّث، جرب تاني');
+      render();
+    }
+  }
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  load();
+})();
+</script>
+</body>
+</html>
