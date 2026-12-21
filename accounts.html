@@ -19,7 +19,7 @@
 (function () {
   'use strict';
   var S = window.SPEED, el = S.el, app = document.getElementById('app');
-  var st = { token: S.get('admin', ''), from: S.today().slice(0, 8) + '01', to: S.today(), data: null, prices: null, busy: false };
+  var st = { token: S.get('admin', ''), from: S.today().slice(0, 8) + '01', to: S.today(), data: null, prices: null, archive: {}, busy: false };
 
   function login(msg) {
     var pw = el('input', { type: 'password', placeholder: 'كلمة مرور الحسابات', inputmode: 'numeric' });
@@ -81,6 +81,82 @@
     ])]);
   }
 
+  function monthKey(d) { return String(d).slice(0, 7); }
+  function monthRange(key) {
+    var y = +key.slice(0, 4), m = +key.slice(5, 7);
+    var first = key + '-01';
+    var last = new Date(y, m, 0);
+    var lastISO = last.getFullYear() + '-' + (last.getMonth() + 1 < 10 ? '0' : '') + (last.getMonth() + 1) + '-' + (last.getDate() < 10 ? '0' : '') + last.getDate();
+    return { from: first, to: lastISO };
+  }
+  function monthLabel(key) {
+    var M = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+    return M[+key.slice(5, 7) - 1] + ' ' + S.arN(key.slice(0, 4));
+  }
+  function sumRows(rows) {
+    var t = { shifts: 0, days: 0, pax: 0, out: 0, back: 0, money: 0, hasMoney: false };
+    (rows || []).forEach(function (r) {
+      t.shifts += +r.shifts || 0; t.days += +r.days || 0;
+      t.pax += +r.passengers || 0; t.out += +r.workers || 0; t.back += +r.workersIn || 0;
+      var pr = priceOf(r.line);
+      if (pr != null) { t.hasMoney = true; t.money += pr * (+r.shifts || 0); }
+    });
+    return t;
+  }
+
+  function archiveSection() {
+    var keys = Object.keys(st.archive || {}).sort().reverse();
+    var list = el('div', { class: 'list' });
+    if (!keys.length) list.appendChild(el('div', { class: 'empty', text: 'مفيش شهور مقفولة لسه' }));
+    keys.forEach(function (k) {
+      var a = st.archive[k] || {};
+      var tot = a.totals || {};
+      var det = el('div', { class: 'small', style: { display: 'none' } },
+        (a.rows || []).map(function (r) {
+          return el('div', { text: '• ' + (r.name || '—') + ' — خط ' + S.arN(r.line || '—') + ' · ورديات ' + S.arN(r.shifts || 0) + (r.amount != null ? ' · ' + S.arN(r.amount) + ' ج' : '') });
+        }));
+      var btn = el('button', { class: 'btn flat sm', type: 'button', text: 'التفاصيل', onclick: function () {
+        det.style.display = det.style.display === 'none' ? 'block' : 'none';
+      } });
+      list.appendChild(el('div', { class: 'item' }, [
+        el('div', { class: 'grow' }, [
+          el('div', { class: 'nm', text: monthLabel(k) }),
+          el('div', { class: 'meta', text: 'ورديات ' + S.arN(tot.shifts || 0) + ' · ركاب ' + S.arN(tot.pax || 0) + (tot.hasMoney ? ' · ' + S.arN(tot.money) + ' ج' : '') }),
+          det
+        ]),
+        btn
+      ]));
+    });
+    return el('section', { class: 'card tight' }, [
+      el('h2', { class: 'title sm', text: 'الأرشيف الشهري المقفول' }),
+      list
+    ]);
+  }
+
+  async function closeMonth() {
+    var key = monthKey(S.today());
+    if (st.archive && st.archive[key] && !window.confirm('الشهر ده مقفول قبل كده — تحفظه تاني بأرقام النهاردة؟')) return;
+    var rng = monthRange(key);
+    if (!window.confirm('تقفل شهر ' + monthLabel(key) + ' وتحفظه في الأرشيف؟')) return;
+    try {
+      var c = await S.api('settleClose', { token: st.token, from: rng.from, to: rng.to });
+      if (!c || !c.ok) { S.toast(S.errMsg(c)); return; }
+      var a = await S.api('accounts', { token: st.token, from: rng.from, to: rng.to });
+      if (!a || !a.ok) { S.toast('اتقفل بس مش قادر أجيب الأرقام'); return; }
+      var rows = (a.rows || []).map(function (r) {
+        var pr = priceOf(r.line);
+        return { name: r.name, line: r.line, shifts: +r.shifts || 0, days: +r.days || 0, passengers: +r.passengers || 0, workers: +r.workers || 0, workersIn: +r.workersIn || 0, amount: pr == null ? null : pr * (+r.shifts || 0) };
+      });
+      var archive = st.archive || {};
+      archive[key] = { closedAt: new Date().toISOString(), from: rng.from, to: rng.to, rows: rows, totals: sumRows(rows) };
+      var sv = await S.api('saveSetting', { token: st.token, key: 'archive', value: JSON.stringify(archive) });
+      if (!sv || !sv.ok) { S.toast('اتقفل بس الأرشيف مش اتحفظ'); return; }
+      st.archive = archive;
+      S.toast('اتقفل واتحفظ في الأرشيف');
+      render();
+    } catch (e) { S.toast('حصلت مشكلة، جرب تاني'); }
+  }
+
   function render() {
     var from = el('input', { type: 'date', value: st.from, onchange: function () { st.from = this.value; load(); } });
     var to = el('input', { type: 'date', value: st.to, onchange: function () { st.to = this.value; load(); } });
@@ -111,7 +187,9 @@
           : 'الأسعار لسه متحددتش، فالحساب بيعد الورديات والركاب والعمال بس من غير فلوس.' })
       ]),
       el('section', { class: 'card tight' }, [table()]),
-      close
+      close,
+      el('button', { class: 'btn full', type: 'button', text: 'اقفل الشهر ده واحفظه في الأرشيف', onclick: closeMonth }),
+      archiveSection()
     );
   }
 
@@ -122,6 +200,7 @@
       if (!r || !r.ok) { st.token = ''; st.data = null; return login((r && r.error) ? 'كلمة المرور غلط' : 'مش قادر أجيب البيانات'); }
       st.data = r;
       if (st.prices === null) { try { st.prices = await S.setting('prices') || {}; } catch (e) { st.prices = {}; } }
+      if (!st.archiveLoaded) { try { st.archive = await S.setting('archive') || {}; } catch (e) { st.archive = {}; } st.archiveLoaded = true; }
       render();
     } catch (e) {
       if (!st.data) return login('مش قادر أوصل للسيرفر');
